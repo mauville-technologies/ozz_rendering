@@ -1,12 +1,15 @@
 #include "rhi_device_webgpu.h"
 
 #include "utils/rhi_webgpu_types.h"
+#include "utils/rhi_webgpu_compat.h"
 
 #include <ozz_rendering/rhi_renderpass.h>
 
+#if !defined(__EMSCRIPTEN__)
 #include <dawn/dawn_proc.h>
 #include <dawn/native/DawnNative.h>
 #include <slang.h>
+#endif
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -19,9 +22,14 @@
 #include <windows.h>
 #endif
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 namespace OZZ::rendering::webgpu {
 
     namespace {
+#if !defined(__EMSCRIPTEN__)
         // Build a WGPUSurface from platform-native window handles. Moved here from the
         // engine's SDL window so all Dawn/WebGPU surface construction lives in the backend.
         WGPUSurface CreateSurfaceFromNativeHandles(WGPUInstance instance,
@@ -60,6 +68,19 @@ namespace OZZ::rendering::webgpu {
                     return nullptr;
             }
         }
+#else
+        // Web: the surface is the page's <canvas>. emdawnwebgpu takes a CSS
+        // selector; "#canvas" is Emscripten's default canvas element id.
+        WGPUSurface CreateSurfaceFromCanvas(WGPUInstance instance, const char* selector) {
+            WGPUEmscriptenSurfaceSourceCanvasHTMLSelector canvasDesc = {};
+            canvasDesc.chain.sType = WGPUSType_EmscriptenSurfaceSourceCanvasHTMLSelector;
+            canvasDesc.selector    = WGPUStringView{ selector, WGPU_STRLEN };
+
+            WGPUSurfaceDescriptor surfDesc = {};
+            surfDesc.nextInChain = &canvasDesc.chain;
+            return wgpuInstanceCreateSurface(instance, &surfDesc);
+        }
+#endif
     } // namespace
 
     // -------------------------------------------------------------------------
@@ -117,7 +138,9 @@ namespace OZZ::rendering::webgpu {
         if (device)    wgpuDeviceRelease(device);
         if (adapter)   wgpuAdapterRelease(adapter);
         if (instance)  wgpuInstanceRelease(instance);
+#if !defined(__EMSCRIPTEN__)
         if (slangSession) slangSession->release();
+#endif
     }
 
     // -------------------------------------------------------------------------
@@ -125,6 +148,10 @@ namespace OZZ::rendering::webgpu {
     // -------------------------------------------------------------------------
 
     void RHIDeviceWebGPU::initialize() {
+#if !defined(__EMSCRIPTEN__)
+        // ------------------------------------------------------------------
+        // Desktop (native Dawn)
+        // ------------------------------------------------------------------
         // Register Dawn native procs (required for static/non-monolithic Dawn linking)
         dawnProcSetProcs(&dawn::native::GetProcs());
 
@@ -187,6 +214,75 @@ namespace OZZ::rendering::webgpu {
             },
             &device);
         if (!device) throw std::runtime_error("Failed to create WebGPU device");
+#else
+        // ------------------------------------------------------------------
+        // Web (emdawnwebgpu — browser navigator.gpu). No Dawn procs, no Slang.
+        // Adapter/device requests are asynchronous; ASYNCIFY lets us block on
+        // them by pumping the browser event loop via emscripten_sleep.
+        // ------------------------------------------------------------------
+        WGPUInstanceDescriptor instanceDesc = {};
+        instance = wgpuCreateInstance(&instanceDesc);
+        if (!instance) throw std::runtime_error("Failed to create WebGPU instance");
+
+        // Surface from the page canvas (Emscripten's default "#canvas").
+        surface = CreateSurfaceFromCanvas(instance, "#canvas");
+        if (!surface) throw std::runtime_error("Failed to create WebGPU canvas surface");
+
+        // Adapter (async on web)
+        WGPURequestAdapterOptions adapterOpts = {};
+        adapterOpts.compatibleSurface = surface;
+        adapterOpts.powerPreference   = WGPUPowerPreference_HighPerformance;
+        {
+            struct AdapterReq { WGPUAdapter adapter{nullptr}; bool done{false}; } req;
+            WGPURequestAdapterCallbackInfo cbInfo = {};
+            cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+            cbInfo.callback = [](WGPURequestAdapterStatus status, WGPUAdapter a,
+                                 WGPUStringView message, void* ud1, void*) {
+                auto* r = static_cast<AdapterReq*>(ud1);
+                if (status == WGPURequestAdapterStatus_Success) r->adapter = a;
+                else spdlog::error("WebGPU adapter request failed: {}", message.data ? message.data : "");
+                r->done = true;
+            };
+            cbInfo.userdata1 = &req;
+            wgpuInstanceRequestAdapter(instance, &adapterOpts, cbInfo);
+            while (!req.done) emscripten_sleep(1);
+            adapter = req.adapter;
+        }
+        if (!adapter) throw std::runtime_error("No suitable WebGPU adapter found");
+
+        // Device (async on web)
+        WGPUDeviceDescriptor deviceDesc = {};
+        deviceDesc.label = WGPUStringView{ "ozz_rendering_webgpu", WGPU_STRLEN };
+        deviceDesc.uncapturedErrorCallbackInfo.callback =
+            [](WGPUDevice const*, WGPUErrorType type, WGPUStringView message, void*, void*) {
+                spdlog::error("WebGPU error ({}): {}", static_cast<int>(type),
+                              message.data ? message.data : "");
+            };
+        deviceDesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+        deviceDesc.deviceLostCallbackInfo.callback =
+            [](WGPUDevice const*, WGPUDeviceLostReason reason, WGPUStringView message, void*, void*) {
+                if (reason != WGPUDeviceLostReason_Destroyed)
+                    spdlog::error("WebGPU device lost ({}): {}", static_cast<int>(reason),
+                                  message.data ? message.data : "");
+            };
+        {
+            struct DeviceReq { WGPUDevice device{nullptr}; bool done{false}; } req;
+            WGPURequestDeviceCallbackInfo cbInfo = {};
+            cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+            cbInfo.callback = [](WGPURequestDeviceStatus status, WGPUDevice d,
+                                 WGPUStringView message, void* ud1, void*) {
+                auto* r = static_cast<DeviceReq*>(ud1);
+                if (status == WGPURequestDeviceStatus_Success) r->device = d;
+                else spdlog::error("WebGPU device request failed: {}", message.data ? message.data : "");
+                r->done = true;
+            };
+            cbInfo.userdata1 = &req;
+            wgpuAdapterRequestDevice(adapter, &deviceDesc, cbInfo);
+            while (!req.done) emscripten_sleep(1);
+            device = req.device;
+        }
+        if (!device) throw std::runtime_error("Failed to create WebGPU device");
+#endif
 
         queue = wgpuDeviceGetQueue(device);
 
@@ -313,7 +409,12 @@ namespace OZZ::rendering::webgpu {
         // Acquire current surface texture
         WGPUSurfaceTexture surfaceTex = {};
         wgpuSurfaceGetCurrentTexture(surface, &surfaceTex);
+#if defined(__EMSCRIPTEN__)
+        if (surfaceTex.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
+            surfaceTex.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+#else
         if (surfaceTex.status != WGPUSurfaceGetCurrentTextureStatus_Success) {
+#endif
             return RHIFrameContext::Null();
         }
 
@@ -364,7 +465,11 @@ namespace OZZ::rendering::webgpu {
         // command buffer reclamation, recording-context lifecycle). Without it, that
         // internal state never advances and eventually hits an internal assertion
         // (GetPendingRecordingContext) once enough frames/resources have piled up.
+        // On the web the browser's event loop drives this; wgpuDeviceTick does not
+        // exist in emdawnwebgpu.
+#if !defined(__EMSCRIPTEN__)
         wgpuDeviceTick(device);
+#endif
 
         // Release the swapchain texture handle allocated in BeginFrame
         RHITextureHandle colorHandle = frameContext.GetBackbufferImage();
@@ -638,7 +743,7 @@ namespace OZZ::rendering::webgpu {
 
         WGPUFragmentState fragState {};
         fragState.module      = shader.fragmentModule;
-        fragState.entryPoint = shader.fragmentEntryPoint.c_str();
+        fragState.entryPoint = OZZ_WGPU_STR(shader.fragmentEntryPoint.c_str());
         fragState.targetCount = 1;
         fragState.targets     = &colorTarget;
 
@@ -682,7 +787,7 @@ namespace OZZ::rendering::webgpu {
         desc.layout = key.pipelineLayout;
 
         desc.vertex.module       = shader.vertexModule;
-        desc.vertex.entryPoint = shader.vertexEntryPoint.c_str();
+        desc.vertex.entryPoint = OZZ_WGPU_STR(shader.vertexEntryPoint.c_str());
         desc.vertex.bufferCount  = state.VertexInput.BindingCount;
         desc.vertex.buffers      = bufLayouts.empty() ? nullptr : bufLayouts.data();
 
@@ -1026,7 +1131,11 @@ namespace OZZ::rendering::webgpu {
 
     RHIShaderHandle RHIDeviceWebGPU::CreateShader(ShaderFileParams&& fileParams) {
         std::lock_guard<std::mutex> lock(apiMutex);
+#if defined(__EMSCRIPTEN__)
+        RHIShaderWebGPU shader(device, nullptr, std::move(fileParams));
+#else
         RHIShaderWebGPU shader(device, slangSession, std::move(fileParams));
+#endif
         if (!shader.IsValid()) return RHIShaderHandle::Null();
         RHIShaderHandle handle = shaderPool.Allocate(std::move(shader));
         auto* s = shaderPool.Get(handle);
@@ -1036,7 +1145,11 @@ namespace OZZ::rendering::webgpu {
 
     RHIShaderHandle RHIDeviceWebGPU::CreateShader(ShaderSourceParams&& sourceParams) {
         std::lock_guard<std::mutex> lock(apiMutex);
+#if defined(__EMSCRIPTEN__)
+        RHIShaderWebGPU shader(device, nullptr, std::move(sourceParams));
+#else
         RHIShaderWebGPU shader(device, slangSession, std::move(sourceParams));
+#endif
         if (!shader.IsValid()) return RHIShaderHandle::Null();
         RHIShaderHandle handle = shaderPool.Allocate(std::move(shader));
         auto* s = shaderPool.Get(handle);

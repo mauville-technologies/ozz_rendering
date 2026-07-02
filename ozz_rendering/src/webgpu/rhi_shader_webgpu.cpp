@@ -1,8 +1,9 @@
 #include "rhi_shader_webgpu.h"
 
-#include "slang/slang_compile.h"
 #include "utils/push_constants.h"
+#include "utils/rhi_webgpu_compat.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -11,10 +12,15 @@
 #include <vector>
 
 #include <spdlog/spdlog.h>
+
+#if !defined(__EMSCRIPTEN__)
+#include "slang/slang_compile.h"
 #include <slang.h>
+#endif
 
 namespace OZZ::rendering::webgpu {
 
+#if !defined(__EMSCRIPTEN__)
     static std::string readFile(const std::filesystem::path& path) {
         std::ifstream f(path, std::ios::binary);
         if (!f) throw std::runtime_error("Failed to open shader file: " + path.string());
@@ -22,6 +28,7 @@ namespace OZZ::rendering::webgpu {
         ss << f.rdbuf();
         return ss.str();
     }
+#endif
 
     WGPUShaderModule RHIShaderWebGPU::createWGSLModule(WGPUDevice device,
                                                         const char* wgsl,
@@ -33,10 +40,12 @@ namespace OZZ::rendering::webgpu {
 
         WGPUShaderModuleDescriptor desc = {};
         desc.nextInChain = &wgslDesc.chain;
-        desc.label       = label;
+        desc.label       = OZZ_WGPU_STR(label);
 
         return wgpuDeviceCreateShaderModule(device, &desc);
     }
+
+#if !defined(__EMSCRIPTEN__)
 
     RHIPipelineLayoutDescriptor RHIShaderWebGPU::reflectLayout(slang::IComponentType* linked) {
         RHIPipelineLayoutDescriptor result {};
@@ -213,6 +222,131 @@ namespace OZZ::rendering::webgpu {
 
         return vertexModule != nullptr;
     }
+
+#else // __EMSCRIPTEN__ — web backend: load offline-compiled WGSL
+
+    namespace {
+        // Parse the first unsigned integer at/after `pos` in `s`.
+        uint32_t parseUintAt(const std::string& s, size_t pos) {
+            while (pos < s.size() && (s[pos] < '0' || s[pos] > '9')) ++pos;
+            uint32_t v = 0;
+            bool any = false;
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                v = v * 10 + static_cast<uint32_t>(s[pos] - '0');
+                ++pos; any = true;
+            }
+            return any ? v : 0;
+        }
+    } // namespace
+
+    // Rebuild the pipeline layout from the WGSL resource declarations. Each
+    // resource is emitted by slangc as `@binding(B) @group(G) var<...> name : T;`,
+    // which is authoritative for what WebGPU expects. This mirrors what
+    // reflectLayout() derives from Slang reflection on desktop.
+    RHIPipelineLayoutDescriptor RHIShaderWebGPU::parseLayoutFromWGSL(const std::string& wgsl) {
+        RHIPipelineLayoutDescriptor result {};
+
+        std::istringstream in(wgsl);
+        std::string line;
+        while (std::getline(in, line)) {
+            const auto gpos = line.find("@group(");
+            const auto bpos = line.find("@binding(");
+            if (gpos == std::string::npos || bpos == std::string::npos) continue;
+            if (line.find("var") == std::string::npos) continue;
+
+            const uint32_t group   = parseUintAt(line, gpos + 7);
+            const uint32_t binding = parseUintAt(line, bpos + 9);
+
+            DescriptorType descType;
+            if (line.find("var<uniform>") != std::string::npos) {
+                descType = DescriptorType::UniformBuffer;
+            } else if (line.find("var<storage, read>") != std::string::npos ||
+                       line.find("var<storage,read>") != std::string::npos) {
+                descType = DescriptorType::ReadOnlyStorageBuffer;
+            } else if (line.find("var<storage") != std::string::npos) {
+                descType = DescriptorType::StorageBuffer;
+            } else if (line.find("texture_") != std::string::npos) {
+                descType = DescriptorType::SampledImage;
+            } else if (line.find("sampler") != std::string::npos) {
+                descType = DescriptorType::Sampler;
+            } else {
+                continue;
+            }
+
+            // Set 3 is the dedicated push-constant slot (emulated as a uniform).
+            if (group == PushConstantSet) {
+                if (result.PushConstantCount == 0) {
+                    result.PushConstants[result.PushConstantCount++] = {
+                        ShaderStageFlags::Vertex | ShaderStageFlags::Fragment,
+                        0,
+                        PushConstantSlotSize,
+                    };
+                }
+                continue;
+            }
+
+            if (group >= MaxDescriptorSets) continue;
+            auto& setDesc = result.Sets[group];
+            if (group + 1 > result.SetCount) result.SetCount = group + 1;
+            if (setDesc.BindingCount < MaxBoundDescriptorSets) {
+                setDesc.Bindings[setDesc.BindingCount++] = {
+                    binding,
+                    descType,
+                    1,
+                    ShaderStageFlags::All,
+                };
+            }
+        }
+
+        return result;
+    }
+
+    bool RHIShaderWebGPU::loadWGSL(WGPUDevice device, const std::string& wgsl) {
+        if (wgsl.empty()) {
+            spdlog::error("WebGPU(web): empty WGSL");
+            return false;
+        }
+        pipelineLayoutDescriptor = parseLayoutFromWGSL(wgsl);
+
+        // slangc emits a single WGSL module containing both entry points, so the
+        // vertex and fragment stages share one module.
+        WGPUShaderModule module = createWGSLModule(device, wgsl.c_str(), "wgsl");
+        vertexModule   = module;
+        fragmentModule = module;
+        return vertexModule != nullptr;
+    }
+
+    RHIShaderWebGPU::RHIShaderWebGPU(WGPUDevice device,
+                                      SlangGlobalSession* /*slangSession*/,
+                                      ShaderFileParams&& params) {
+        // The build compiled each <name>.slang to <name>.wgsl (preloaded into the
+        // wasm filesystem). Derive the WGSL path from the requested Slang path.
+        std::filesystem::path wgslPath = !params.Slang.empty() ? params.Slang : params.Vertex;
+        if (wgslPath.empty()) {
+            spdlog::error("WebGPU(web): shader params have no file path");
+            return;
+        }
+        wgslPath.replace_extension(".wgsl");
+
+        std::ifstream f(wgslPath, std::ios::binary);
+        if (!f) {
+            spdlog::error("WebGPU(web): failed to open WGSL '{}'", wgslPath.string());
+            return;
+        }
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        loadWGSL(device, ss.str());
+    }
+
+    RHIShaderWebGPU::RHIShaderWebGPU(WGPUDevice device,
+                                      SlangGlobalSession* /*slangSession*/,
+                                      ShaderSourceParams&& params) {
+        // On web there is no runtime compiler; the Slang field is expected to
+        // already contain WGSL (inline WGSL source).
+        loadWGSL(device, params.Slang);
+    }
+
+#endif // __EMSCRIPTEN__
 
     void RHIShaderWebGPU::Destroy() {
         if (fragmentModule && fragmentModule != vertexModule) {

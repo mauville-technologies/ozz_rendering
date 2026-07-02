@@ -9,7 +9,9 @@
 #include "utils/pipeline_cache.h"
 #include "utils/push_constants.h"
 
+#if !defined(__EMSCRIPTEN__)
 #include <slang.h>
+#endif
 #include <webgpu/webgpu.h>
 
 #include <array>
@@ -177,8 +179,11 @@ namespace OZZ::rendering::webgpu {
         WGPUQueue    queue    {nullptr};
         WGPUSurface  surface  {nullptr};
 
-        // Slang (runtime shader compiler for WebGPU backend)
+        // Slang (runtime shader compiler for WebGPU backend). Desktop only — on
+        // web, shaders are precompiled to WGSL offline and there is no Slang.
+#if !defined(__EMSCRIPTEN__)
         slang::IGlobalSession* slangSession {nullptr};
+#endif
 
         WGPUTextureFormat swapchainFormat {WGPUTextureFormat_BGRA8Unorm};
         WGPUTextureFormat depthFormat     {WGPUTextureFormat_Depth32Float};
