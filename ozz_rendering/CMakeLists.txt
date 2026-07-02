@@ -7,18 +7,27 @@ include(FetchContent)
 set(CMAKE_CXX_STANDARD 23)
 
 add_subdirectory(third_party)
+
+# The backend factory is always compiled. The Vulkan backend and its GLSL→SPIR-V
+# plumbing are desktop-only: wasm has no Vulkan loader, so they are excluded on
+# the web build, which ships the WebGPU backend exclusively.
 set(SOURCES
-        src/glslang/resources.cpp
-
-        src/vulkan/utils/physical_devices.cpp
-
         src/rhi_device.cpp
-        src/vulkan/vma.cpp
-        src/vulkan/rhi_buffer_vulkan.cpp
-        src/vulkan/rhi_device_vulkan.cpp
-        src/vulkan/rhi_shader_vulkan.cpp
-        src/vulkan/rhi_texture_vulkan.cpp
 )
+
+if(NOT EMSCRIPTEN)
+    list(APPEND SOURCES
+            src/glslang/resources.cpp
+
+            src/vulkan/utils/physical_devices.cpp
+
+            src/vulkan/vma.cpp
+            src/vulkan/rhi_buffer_vulkan.cpp
+            src/vulkan/rhi_device_vulkan.cpp
+            src/vulkan/rhi_shader_vulkan.cpp
+            src/vulkan/rhi_texture_vulkan.cpp
+    )
+endif()
 
 if(OZZ_ENABLE_SLANG)
     list(APPEND SOURCES

@@ -2,23 +2,47 @@ project(ozz_rendering_third_party)
 include(FetchContent)
 
 option(OZZ_ENABLE_SLANG "Enable Slang shader compiler (required for Slang shaders on any backend)" OFF)
-option(OZZ_ENABLE_WEBGPU "Enable WebGPU backend via Dawn (implies OZZ_ENABLE_SLANG)" OFF)
+option(OZZ_ENABLE_WEBGPU "Enable WebGPU backend (Dawn on desktop, emdawnwebgpu on web)" OFF)
 
-if(OZZ_ENABLE_WEBGPU)
-    set(OZZ_ENABLE_SLANG ON CACHE BOOL "" FORCE)
-endif()
-
-find_package(Vulkan REQUIRED)
-
+# spdlog is portable and used by every backend on every platform.
 if (NOT TARGET spdlog)
     FetchContent_Declare(
             spdlog_lib
             GIT_REPOSITORY https://github.com/gabime/spdlog.git
             GIT_TAG v1.15.0
     )
-
     FetchContent_MakeAvailable(spdlog_lib)
 endif ()
+
+# ============================================================================
+# Web (WebAssembly) path
+# ----------------------------------------------------------------------------
+# The browser provides WebGPU directly (navigator.gpu). We do NOT build Vulkan
+# (volk/VMA), native Dawn, or the Slang shared library — none of which exist in
+# wasm. Instead we pull WebGPU from Emscripten's `emdawnwebgpu` port, which
+# supplies the standard <webgpu/webgpu.h> / <webgpu/webgpu_cpp.h> — the same API
+# surface the desktop Dawn backend already codes against. Shaders must be
+# precompiled to WGSL (the runtime Slang compiler cannot ship as a .so).
+# ============================================================================
+if (EMSCRIPTEN)
+    add_library(${PROJECT_NAME} INTERFACE)
+    target_link_libraries(${PROJECT_NAME} INTERFACE spdlog)
+    # The port must be present at both compile (for the headers) and link time.
+    target_compile_options(${PROJECT_NAME} INTERFACE "--use-port=emdawnwebgpu")
+    target_link_options(${PROJECT_NAME} INTERFACE "--use-port=emdawnwebgpu")
+    target_compile_definitions(${PROJECT_NAME} INTERFACE OZZ_WEBGPU_ENABLED)
+    message(STATUS "ozz_rendering: web build — WebGPU via emdawnwebgpu port, Vulkan/Dawn/Slang skipped")
+    return()
+endif ()
+
+# ============================================================================
+# Native (desktop) path — Vulkan + Dawn + Slang
+# ============================================================================
+if(OZZ_ENABLE_WEBGPU)
+    set(OZZ_ENABLE_SLANG ON CACHE BOOL "" FORCE)
+endif()
+
+find_package(Vulkan REQUIRED)
 
 FetchContent_Declare(
         volklib
