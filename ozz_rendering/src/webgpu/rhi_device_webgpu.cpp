@@ -458,7 +458,11 @@ namespace OZZ::rendering::webgpu {
         wgpuCommandEncoderRelease(activeEncoder);
         activeEncoder = nullptr;
 
+        // On web the browser presents automatically at the end of the
+        // requestAnimationFrame callback; wgpuSurfacePresent is unsupported there.
+#if !defined(__EMSCRIPTEN__)
         wgpuSurfacePresent(surface);
+#endif
 
         // Dawn (native/Vulkan backend) needs this pumped once per frame to process
         // completed GPU work and advance internal per-queue bookkeeping (submitted
