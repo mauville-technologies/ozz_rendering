@@ -186,6 +186,10 @@ namespace OZZ::rendering::webgpu {
 #endif
 
         WGPUTextureFormat swapchainFormat {WGPUTextureFormat_BGRA8Unorm};
+        // The format used for the per-frame swapchain texture *view*. Equal to
+        // swapchainFormat when the surface itself supports an sRGB storage format;
+        // otherwise the sRGB-view-on-Unorm-storage workaround (see initialize()).
+        WGPUTextureFormat swapchainViewFormat {WGPUTextureFormat_BGRA8Unorm};
         WGPUTextureFormat depthFormat     {WGPUTextureFormat_Depth32Float};
         uint32_t          swapchainWidth  {0};
         uint32_t          swapchainHeight {0};

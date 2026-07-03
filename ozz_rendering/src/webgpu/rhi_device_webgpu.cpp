@@ -19,6 +19,9 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -295,14 +298,41 @@ namespace OZZ::rendering::webgpu {
         WGPUSurfaceCapabilities caps = {};
         wgpuSurfaceGetCapabilities(surface, adapter, &caps);
         swapchainFormat = (caps.formatCount > 0) ? caps.formats[0] : WGPUTextureFormat_BGRA8Unorm;
+        bool foundSrgb = false;
         for (size_t i = 0; i < caps.formatCount; i++) {
+            spdlog::debug("WebGPU surface capability format[{}] = {}", i, static_cast<int>(caps.formats[i]));
             if (caps.formats[i] == WGPUTextureFormat_BGRA8UnormSrgb ||
                 caps.formats[i] == WGPUTextureFormat_RGBA8UnormSrgb) {
                 swapchainFormat = caps.formats[i];
+                foundSrgb = true;
                 break;
             }
         }
         wgpuSurfaceCapabilitiesFreeMembers(caps);
+
+        // Some backends (observed: Dawn/D3D12 on Windows) never list an sRGB storage
+        // format in surface capabilities at all — only the plain Unorm variant. WebGPU
+        // still lets a Unorm-storage surface be viewed as its sRGB-encoding-equivalent
+        // format, as long as that view format is declared in the surface configuration
+        // (see configureSurface()) and the per-frame texture view is created with it
+        // explicitly (see BeginFrame()). That view format is what we track here and use
+        // for both the actual view creation and the render-pipeline's color target format.
+        if (foundSrgb) {
+            swapchainViewFormat = swapchainFormat;
+            spdlog::debug("WebGPU selected sRGB surface format {}", static_cast<int>(swapchainFormat));
+        } else if (swapchainFormat == WGPUTextureFormat_BGRA8Unorm) {
+            swapchainViewFormat = WGPUTextureFormat_BGRA8UnormSrgb;
+            spdlog::warn("WebGPU: no sRGB surface storage format available; using sRGB view {} over Unorm storage {}",
+                         static_cast<int>(swapchainViewFormat), static_cast<int>(swapchainFormat));
+        } else if (swapchainFormat == WGPUTextureFormat_RGBA8Unorm) {
+            swapchainViewFormat = WGPUTextureFormat_RGBA8UnormSrgb;
+            spdlog::warn("WebGPU: no sRGB surface storage format available; using sRGB view {} over Unorm storage {}",
+                         static_cast<int>(swapchainViewFormat), static_cast<int>(swapchainFormat));
+        } else {
+            swapchainViewFormat = swapchainFormat;
+            spdlog::warn("WebGPU: no sRGB surface format available and no known sRGB view for storage format {} "
+                         "— output will be un-gamma-corrected", static_cast<int>(swapchainFormat));
+        }
 
         // Initial size
         auto [w, h] = platformContext.GetWindowFramebufferSizeFunction();
@@ -373,6 +403,13 @@ namespace OZZ::rendering::webgpu {
         config.width       = swapchainWidth;
         config.height      = swapchainHeight;
         config.presentMode = WGPUPresentMode_Fifo;
+        // Declare the sRGB view format up front when the storage format itself isn't
+        // sRGB (see initialize()) — WebGPU requires view formats to be listed here
+        // before a texture view can request them at acquire time.
+        if (swapchainViewFormat != swapchainFormat) {
+            config.viewFormatCount = 1;
+            config.viewFormats     = &swapchainViewFormat;
+        }
         wgpuSurfaceConfigure(surface, &config);
     }
 
@@ -422,7 +459,20 @@ namespace OZZ::rendering::webgpu {
         RHITextureWebGPU swapTex {};
         swapTex.IsSwapchainImage = true;
         swapTex.Texture   = surfaceTex.texture; // not owned
-        swapTex.TextureView = wgpuTextureCreateView(surfaceTex.texture, nullptr);
+        // View explicitly in swapchainViewFormat: when the surface storage format isn't
+        // sRGB (see initialize()), this requests the sRGB-encoding view declared in
+        // configureSurface()'s viewFormats so the GPU still gamma-corrects on write.
+        {
+            WGPUTextureViewDescriptor swapViewDesc {};
+            swapViewDesc.format          = swapchainViewFormat;
+            swapViewDesc.dimension       = WGPUTextureViewDimension_2D;
+            swapViewDesc.baseMipLevel    = 0;
+            swapViewDesc.mipLevelCount   = 1;
+            swapViewDesc.baseArrayLayer  = 0;
+            swapViewDesc.arrayLayerCount = 1;
+            swapViewDesc.aspect          = WGPUTextureAspect_All;
+            swapTex.TextureView = wgpuTextureCreateView(surfaceTex.texture, &swapViewDesc);
+        }
         swapTex.Width     = swapchainWidth;
         swapTex.Height    = swapchainHeight;
         // Swapchain images are always a color format; the exact enum only needs to be
@@ -532,8 +582,14 @@ namespace OZZ::rendering::webgpu {
             if (!tex) continue;
 
             // Capture the first color attachment's format for pipeline key building.
+            // The swapchain image's bound view may be in swapchainViewFormat rather than
+            // its own storage format (see BeginFrame()'s sRGB-view-on-Unorm-storage
+            // workaround) — the pipeline's color target format must match the *view*
+            // actually bound in the attachment, not the texture's underlying storage format.
             if (i == 0) {
-                activePassColorFormat = wgpuTextureGetFormat(tex->Texture);
+                activePassColorFormat = tex->IsSwapchainImage
+                    ? swapchainViewFormat
+                    : wgpuTextureGetFormat(tex->Texture);
                 activePassWidth  = tex->Width;
                 activePassHeight = tex->Height;
             }
