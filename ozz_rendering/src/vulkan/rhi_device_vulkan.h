@@ -50,6 +50,7 @@ namespace OZZ::rendering::vk {
         RHIFrameContext BeginFrame() override;
         void SubmitAndPresentFrame(RHIFrameContext&& frameContext) override;
         std::pair<uint32_t, uint32_t> GetSwapchainExtent() const override;
+        uint32_t GetFramesInFlight() const override { return framesInFlight; }
 
         // Command Buffer Recording - Render Pass
         void BeginRenderPass(const RHIFrameContext& frameContext, const RenderPassDescriptor&) override;
