@@ -50,6 +50,7 @@ namespace OZZ::rendering::vk {
         RHIFrameContext BeginFrame() override;
         void SubmitAndPresentFrame(RHIFrameContext&& frameContext) override;
         std::pair<uint32_t, uint32_t> GetSwapchainExtent() const override;
+        void NotifySurfaceResized(uint32_t width, uint32_t height) override;
         uint32_t GetFramesInFlight() const override { return framesInFlight; }
 
         // Command Buffer Recording - Render Pass
@@ -212,6 +213,8 @@ namespace OZZ::rendering::vk {
          * Swapchain Vulkan objects
          */
         VkExtent2D swapchainExtent {};
+        // Set by NotifySurfaceResized; BeginFrame recreates the swapchain once (called from the frame thread).
+        bool bSurfaceResized {false};
         VkSurfaceFormatKHR swapchainSurfaceFormat {};
         std::vector<VkImage> swapchainImages;
         std::vector<VkImageView> swapchainImageViews;

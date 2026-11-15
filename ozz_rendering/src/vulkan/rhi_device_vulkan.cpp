@@ -8,6 +8,7 @@
 #include "utils/rhi_vulkan_types.h"
 
 #include <algorithm>
+#include <tuple>
 #include <cassert>
 #include <fstream>
 #include <ranges>
@@ -537,6 +538,20 @@ namespace OZZ::rendering::vk {
 
         swapchainSurfaceFormat = ChooseSurfaceFormatAndColorSpace(physicalDevices.SelectedDevice().SurfaceFormats);
         swapchainExtent = surfaceCapabilities.currentExtent;
+        // 0xFFFFFFFF means the swapchain decides the size (Wayland, or a not-yet-mapped window): use the window's.
+        if (swapchainExtent.width == UINT32_MAX || swapchainExtent.height == UINT32_MAX) {
+            int width = 1, height = 1;
+            if (platformContext.GetWindowFramebufferSizeFunction)
+                std::tie(width, height) = platformContext.GetWindowFramebufferSizeFunction();
+            swapchainExtent = {
+                std::clamp(static_cast<uint32_t>(std::max(width, 1)),
+                           surfaceCapabilities.minImageExtent.width,
+                           surfaceCapabilities.maxImageExtent.width),
+                std::clamp(static_cast<uint32_t>(std::max(height, 1)),
+                           surfaceCapabilities.minImageExtent.height,
+                           surfaceCapabilities.maxImageExtent.height),
+            };
+        }
 
         auto queueFamily = physicalDevices.SelectedQueueFamily();
         VkSwapchainCreateInfoKHR swapchainCreateInfo {
@@ -946,6 +961,13 @@ namespace OZZ::rendering::vk {
     // === Frame ===
     // ============================================================
 
+    void RHIDeviceVulkan::NotifySurfaceResized(uint32_t width, uint32_t height) {
+        // Wayland never reports the swapchain out of date (the swapchain sets the window's size), so without this a
+        // resized or maximised window keeps the old swapchain and the compositor stretches it.
+        if (width != swapchainExtent.width || height != swapchainExtent.height)
+            bSurfaceResized = true;
+    }
+
     RHIFrameContext RHIDeviceVulkan::BeginFrame() {
         OZZ_PROFILE_FUNCTION;
         const auto& submissionContext = submissionContexts[currentFrame];
@@ -965,6 +987,13 @@ namespace OZZ::rendering::vk {
         }
         for (const auto& deletionFunc : deletions) {
             deletionFunc();
+        }
+
+        if (bSurfaceResized) {
+            bSurfaceResized = false;
+            if (!recreateSwapchain()) {
+                return RHIFrameContext::Null();
+            }
         }
 
         uint32_t imageIndex;
