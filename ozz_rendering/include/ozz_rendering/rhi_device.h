@@ -118,6 +118,9 @@ namespace OZZ::rendering {
         virtual RHIFrameContext BeginFrame() = 0;
         virtual void SubmitAndPresentFrame(RHIFrameContext&& frameContext) = 0;
         virtual std::pair<uint32_t, uint32_t> GetSwapchainExtent() const = 0;
+        /** The window's drawable area changed size. Backends that cannot detect this themselves (Vulkan on Wayland never
+         *  reports the swapchain out of date) resize their swapchain at the next BeginFrame. */
+        virtual void NotifySurfaceResized(uint32_t width, uint32_t height) {}
         virtual uint32_t GetFramesInFlight() const = 0;
 
         // Command Buffer Recording - Render Pass
