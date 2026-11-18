@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <vector>
+
+#include <unordered_map>
+
 #include "ozz_rendering/utils/resource_pool.h"
 #include "rhi_buffer_vulkan.h"
 
@@ -11,8 +15,8 @@
 #include "rhi_texture_vulkan.h"
 #include "utils/physical_devices.h"
 
-#include <ozz_rendering/rhi_device.h>
 #include <ozz_rendering/profiling.h>
+#include <ozz_rendering/rhi_device.h>
 
 #include <array>
 #include <mutex>
@@ -51,6 +55,7 @@ namespace OZZ::rendering::vk {
         void SubmitAndPresentFrame(RHIFrameContext&& frameContext) override;
         std::pair<uint32_t, uint32_t> GetSwapchainExtent() const override;
         void NotifySurfaceResized(uint32_t width, uint32_t height) override;
+
         uint32_t GetFramesInFlight() const override { return framesInFlight; }
 
         // Command Buffer Recording - Render Pass
@@ -130,6 +135,7 @@ namespace OZZ::rendering::vk {
         bool createCommandBufferPool();
         bool createSubmissionContexts();
         bool initializeQueue();
+        /** Adds a descriptor pool (callers hold descriptorPoolMutex once the device is running). */
         bool createDescriptorPool();
 
         // Swapchain recreation
@@ -248,7 +254,10 @@ namespace OZZ::rendering::vk {
         ResourcePool<DescriptorSetLayoutTag, VkDescriptorSetLayout> descriptorSetLayoutResourcePool;
         ResourcePool<DescriptorSetTag, VkDescriptorSet> descriptorSetResourcePool;
 
-        VkDescriptorPool descriptorPool {VK_NULL_HANDLE};
+        // Descriptor pools: another is added when the last one is full; each set is freed to the pool it came from.
+        // Guarded by descriptorPoolMutex.
+        std::vector<VkDescriptorPool> descriptorPools;
+        std::unordered_map<VkDescriptorSet, VkDescriptorPool> descriptorSetPools;
 
         // Tracy GPU profiling context
         TracyVkCtx tracyGpuContext {nullptr};

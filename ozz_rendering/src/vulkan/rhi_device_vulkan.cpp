@@ -8,11 +8,11 @@
 #include "utils/rhi_vulkan_types.h"
 
 #include <algorithm>
-#include <tuple>
 #include <cassert>
 #include <fstream>
 #include <ranges>
 #include <spdlog/spdlog.h>
+#include <tuple>
 
 #include <ozz_rendering/profiling.h>
 
@@ -95,13 +95,16 @@ namespace OZZ::rendering::vk {
             }
         })
         , descriptorSetResourcePool([this](VkDescriptorSet& set) {
-            if (set != VK_NULL_HANDLE && descriptorPool != VK_NULL_HANDLE) {
-                // Pool free requires external synchronization on the shared descriptorPool,
-                // and must be serialized against vkUpdateDescriptorSets of the same set.
-                std::lock_guard lock(descriptorPoolMutex);
-                vkFreeDescriptorSets(device, descriptorPool, 1, &set);
-                set = VK_NULL_HANDLE;
+            if (set == VK_NULL_HANDLE)
+                return;
+            // Pool free requires external synchronization on the pool, and must be serialized against
+            // vkUpdateDescriptorSets of the same set.
+            std::lock_guard lock(descriptorPoolMutex);
+            if (const auto it = descriptorSetPools.find(set); it != descriptorSetPools.end()) {
+                vkFreeDescriptorSets(device, it->second, 1, &set);
+                descriptorSetPools.erase(it);
             }
+            set = VK_NULL_HANDLE;
         }) {
 
         auto result = volkInitialize();
@@ -196,11 +199,10 @@ namespace OZZ::rendering::vk {
             vmaAllocator = VK_NULL_HANDLE;
         }
 
-        if (descriptorPool != VK_NULL_HANDLE) {
-            vkDestroyDescriptorPool(device, descriptorPool, nullptr);
-            spdlog::trace("Descriptor pool destroyed");
-            descriptorPool = VK_NULL_HANDLE;
-        }
+        for (const auto pool : descriptorPools)
+            vkDestroyDescriptorPool(device, pool, nullptr);
+        descriptorPools.clear();
+        descriptorSetPools.clear();
 
         if (device != VK_NULL_HANDLE) {
             vkDestroyDevice(device, nullptr);
@@ -346,10 +348,8 @@ namespace OZZ::rendering::vk {
             };
             VkCommandBuffer tracyCmdBuf;
             if (vkAllocateCommandBuffers(device, &allocInfo, &tracyCmdBuf) == VK_SUCCESS) {
-                tracyGpuContext = OZZ_GPU_CONTEXT_CREATE(physicalDevices.SelectedDevice().Device,
-                                                       device,
-                                                       graphicsQueue,
-                                                       tracyCmdBuf);
+                tracyGpuContext =
+                    OZZ_GPU_CONTEXT_CREATE(physicalDevices.SelectedDevice().Device, device, graphicsQueue, tracyCmdBuf);
                 OZZ_GPU_CONTEXT_NAME(tracyGpuContext, "Graphics", 8);
                 vkFreeCommandBuffers(device, commandBufferPool, 1, &tracyCmdBuf);
             }
@@ -775,13 +775,13 @@ namespace OZZ::rendering::vk {
             .pPoolSizes = poolSizes,
         };
 
-        if (const auto result = vkCreateDescriptorPool(device, &poolCreateInfo, nullptr, &descriptorPool);
-            result != VK_SUCCESS) {
+        VkDescriptorPool pool {VK_NULL_HANDLE};
+        if (const auto result = vkCreateDescriptorPool(device, &poolCreateInfo, nullptr, &pool); result != VK_SUCCESS) {
             spdlog::error("Failed to create descriptor pool. Error: {}", static_cast<int>(result));
             return false;
         }
-
-        spdlog::trace("Descriptor pool created");
+        descriptorPools.push_back(pool);
+        spdlog::debug("Descriptor pool {} created", descriptorPools.size());
         return true;
     }
 
@@ -1657,21 +1657,33 @@ namespace OZZ::rendering::vk {
             return RHIDescriptorSetHandle::Null();
         }
 
-        VkDescriptorSetAllocateInfo allocInfo {
-            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = descriptorPool,
-            .descriptorSetCount = 1,
-            .pSetLayouts = layout,
-        };
-
         VkDescriptorSet set {VK_NULL_HANDLE};
         {
-            // Pool alloc requires external synchronization on the shared descriptorPool.
+            // Pool alloc requires external synchronization on the pool.
             std::lock_guard lock(descriptorPoolMutex);
-            if (const auto result = vkAllocateDescriptorSets(device, &allocInfo, &set); result != VK_SUCCESS) {
+            const auto allocate = [&](VkDescriptorPool pool) {
+                const VkDescriptorSetAllocateInfo allocInfo {
+                    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                    .descriptorPool = pool,
+                    .descriptorSetCount = 1,
+                    .pSetLayouts = layout,
+                };
+                return vkAllocateDescriptorSets(device, &allocInfo, &set);
+            };
+            // Newest pool first (freed sets return capacity to their own pool); a new pool only when all are full.
+            auto result = VK_ERROR_OUT_OF_POOL_MEMORY;
+            VkDescriptorPool from {VK_NULL_HANDLE};
+            for (auto it = descriptorPools.rbegin(); it != descriptorPools.rend() && result != VK_SUCCESS; ++it)
+                if ((result = allocate(*it)) == VK_SUCCESS)
+                    from = *it;
+            if ((result == VK_ERROR_OUT_OF_POOL_MEMORY || result == VK_ERROR_FRAGMENTED_POOL) &&
+                createDescriptorPool() && (result = allocate(descriptorPools.back())) == VK_SUCCESS)
+                from = descriptorPools.back();
+            if (result != VK_SUCCESS) {
                 spdlog::error("Failed to allocate descriptor set. Error: {}", static_cast<int>(result));
                 return RHIDescriptorSetHandle::Null();
             }
+            descriptorSetPools[set] = from;
         }
 
         return descriptorSetResourcePool.Allocate(std::move(set));
@@ -1836,7 +1848,8 @@ namespace OZZ::rendering::vk {
             result != VK_SUCCESS) {
             spdlog::error("Failed to create image for texture. Error: {} ({}x{} fmt={})",
                           static_cast<int>(result),
-                          descriptor.Width, descriptor.Height,
+                          descriptor.Width,
+                          descriptor.Height,
                           static_cast<int>(descriptor.Format));
             return RHITextureHandle::Null();
         }
@@ -2190,7 +2203,8 @@ namespace OZZ::rendering::vk {
         bindings.reserve(descriptorSetLayoutDescriptor.BindingCount);
         for (auto i = 0U; i < descriptorSetLayoutDescriptor.BindingCount; i++) {
             const auto& srcBinding = descriptorSetLayoutDescriptor.Bindings[i];
-            if (srcBinding.Count == 0) continue;
+            if (srcBinding.Count == 0)
+                continue;
             bindings.push_back({
                 .binding = srcBinding.Binding,
                 .descriptorType = ConvertDescriptorTypeToVulkan(srcBinding.Type),
